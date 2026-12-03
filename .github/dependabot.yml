@@ -15,3 +15,23 @@ updates:
       AllDependencies:
         patterns:
           - "*"
+
+  # GitHub Actions.
+  # Weekly, not monthly: anchore/scan-action pins the Grype binary INSIDE the
+  # action, so bumping the action is the only way that pin moves. A month of
+  # drift here is a month of scanning with an old vulnerability database.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+
+  # Base image. Dependabot understands a digest-pinned
+  # `FROM image:tag@sha256:...` and bumps BOTH the tag and the digest, so
+  # pinning for reproducibility does not leave us frozen on a stale base.
+  # Without this entry a pinned digest never moves and the image silently rots.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"

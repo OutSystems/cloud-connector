@@ -1,3 +1,14 @@
 # https://help.github.com/articles/about-codeowners/
 
 * @OutSystems/cloud-enablement-services
+
+# The build and release pipeline, and everything the vulnerability gate depends
+# on. A change here can publish an unscanned artifact or exfiltrate a token, so
+# it must not ride along in an unrelated review.
+/.github/workflows/     @OutSystems/cloud-enablement-services
+/.github/dependabot.yml @OutSystems/cloud-enablement-services
+/scripts/               @OutSystems/cloud-enablement-services
+/.goreleaser.yaml       @OutSystems/cloud-enablement-services
+/Dockerfile             @OutSystems/cloud-enablement-services
+/.trivyignore           @OutSystems/cloud-enablement-services
+/.grype.yaml            @OutSystems/cloud-enablement-services
