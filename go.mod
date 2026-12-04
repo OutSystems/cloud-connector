@@ -18,6 +18,6 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 )
 
-replace github.com/jpillora/chisel => github.com/outsystems/chisel v1.12.0-os.4
+replace github.com/jpillora/chisel => github.com/outsystems/chisel v1.12.0-os.5
 
 go 1.26.11
