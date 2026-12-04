@@ -1,0 +1,17 @@
+# Trivy ignore file — Chisel
+#
+# Moved from the private rd-PaaS pipeline repo as part of RDODCP-1463.
+# Keeping it here makes every suppression publicly auditable (threat model T12).
+#
+# Governance: every entry needs a Jira reference, a written justification and a
+# review date. The full list is reviewed quarterly and reported to security.
+#
+# CVE-2026-48113 — chisel "ACL Bypass via Post-Handshake SSH Channel ExtraData
+# Injection". FALSE POSITIVE for this build: the fix is already present (PR #51,
+# "Enforce auth ACL on tunnel channels", contained in tags v1.11.5-os.1/2/3).
+# Trivy flags it only because the OutSystems fork tag `1.11.5-os.N` is a SemVer
+# *pre-release* of `1.11.5`, so it sorts *below* the fixed `1.11.5`.
+# Re-evaluate (and remove) when chisel rebases onto an upstream version above
+# 1.11.5, at which point the tag sorts above the fix.
+# Ref: RDODCP-917  |  Review by: 2027-03-31
+CVE-2026-48113
