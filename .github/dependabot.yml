@@ -26,10 +26,7 @@ updates:
       interval: "weekly"
       day: "monday"
 
-  # Base image. Dependabot understands a digest-pinned
-  # `FROM image:tag@sha256:...` and bumps BOTH the tag and the digest, so
-  # pinning for reproducibility does not leave us frozen on a stale base.
-  # Without this entry a pinned digest never moves and the image silently rots.
+  # Base image. Proposes a PR when a newer base image is published.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
