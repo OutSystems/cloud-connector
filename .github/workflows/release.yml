@@ -1,8 +1,7 @@
 # Cloud Connector release — RDODCP-1463
 #
 # Publishes to ghcr.io/outsystems/outsystemscc on a tag push. Replaces the publish
-# half of the private Azure DevOps pipeline
-# (rd-PaaS/pipelines/cloud-connector/templates/publish_image.yaml).
+# half of the pipeline this repository used before (RDODCP-1463).
 #
 # Trigger: a tag of the form v<semver>, e.g. v2.1.4 — this repository's existing
 #   convention, unchanged. GoReleaser derives the version from the tag and
@@ -19,7 +18,7 @@
 #        checksums.txt
 #        outsystemscc_<version>_sbom.spdx.json
 #
-# Order of operations IMPROVES on the ADO pipeline it replaces. ADO builds what
+# Order of operations IMPROVES on the pipeline it replaces, which builds what
 # it scans with `goreleaser release --snapshot --clean`, then publishes with
 # `goreleaser release --clean` -- and --clean wipes dist/ and rebuilds, so the
 # image and the archives it uploads are NOT the ones it scanned. Here GoReleaser
@@ -189,7 +188,7 @@ jobs:
       # T11 / Q6 — alerting with NO repository secret. Opens a GitHub Issue
       # ONLY when a scanner found CRITICAL/HIGH; Slack's GitHub app carries it
       # to the channel via its default-on `issues` feature. A clean scan opens
-      # nothing and the channel stays silent, which is ADO's behaviour.
+      # nothing and the channel stays silent, which is the old behaviour.
       # See alert() in scripts/scan-report.sh for the dedup and
       # public-disclosure reasoning, and rescan.yml for the Slack setup.
       - name: Alert on Trivy findings
@@ -213,7 +212,7 @@ jobs:
           ./scripts/scan-report.sh alert grype grype.json "${PACKAGE}:${version}" "Build-time" "${RUN_URL}"
 
       # T10 / T13. SARIF into GitHub code scanning is the finding HISTORY that
-      # partly replaces what Wiz provided centrally -- per-finding first-seen,
+      # partly replaces what the central scanner provided -- per-finding first-seen,
       # fixed-at and dismissal, queryable per repo. Q2 asks security whether
       # this plus SBOM ingestion is sufficient; shipping it makes that question
       # concrete rather than hypothetical.
@@ -274,7 +273,7 @@ jobs:
 
       # T13. An SPDX SBOM of the image that just passed the gate, attached to
       # the Release below. This is the artifact the internal asset inventory
-      # ingests in place of a Wiz scan, so it must describe the PUBLISHED
+      # ingests in place of the central scan, so it must describe the PUBLISHED
       # image, not a rebuild -- hence it is generated here, from the same local
       # image the scanners read, before anything is pushed.
       #
@@ -298,8 +297,8 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
 
-      # ADO parity: its "Check if image with trimmed tag exists on GHCR" step set
-      # skipRelease=true so a published tag is never overwritten. ADO skipped
+      # Parity with the old pipeline, which set a skipRelease flag so a
+      # published tag is never overwritten. It skipped
       # silently; this fails loudly instead, because a silent skip reads like a
       # successful publish. `latest` is excluded on purpose — it must move.
       - name: Refuse to overwrite an existing version tag or Release
@@ -387,7 +386,7 @@ jobs:
       # files that were on disk when the image built from the same compilation
       # passed Trivy and Grype. `gh release create` is used here instead of a
       # second GoReleaser run precisely so that a rebuild is not possible —
-      # that rebuild is the defect in the ADO pipeline this workflow replaces.
+      # that rebuild is the defect in the pipeline this workflow replaces.
       #
       # --latest, never --prerelease. A pre-release CANNOT be marked latest
       # (GitHub returns 422 "Latest release cannot be draft or prerelease"),
