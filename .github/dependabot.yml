@@ -16,10 +16,8 @@ updates:
         patterns:
           - "*"
 
-  # GitHub Actions.
-  # Weekly, not monthly: anchore/scan-action pins the Grype binary INSIDE the
-  # action, so bumping the action is the only way that pin moves. A month of
-  # drift here is a month of scanning with an old vulnerability database.
+  # GitHub Actions. Weekly: the scan action pins its scanner binary
+  # internally, so bumping the action is the only way that pin moves.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
