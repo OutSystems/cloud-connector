@@ -1,7 +1,7 @@
 # Cloud Connector CI — RDODCP-1463
 #
-# Replaces the build-and-scan half of the private Azure DevOps pipeline
-# (rd-PaaS/pipelines/cloud-connector/templates/publish_image.yaml).
+# Replaces the build-and-scan half of the pipeline this repository used
+# before (RDODCP-1463).
 #
 # Phase 1 deliberately PUBLISHES NOTHING. GoReleaser runs with --snapshot, so
 # the image is built into the runner's local Docker daemon and never pushed.
@@ -22,15 +22,16 @@
 #       CRITICAL/HIGH CVEs in this image are disclosed the moment CI runs.
 #       Accepted deliberately: every finding here concerns a public base image
 #       or a public Go module, and the gate blocks the build until it is fixed.
-#   T17 no secret material is echoed (the ADO token-debug steps are NOT ported)
+#   T17 no secret material is echoed (the old token-debug steps are NOT ported)
 #
-# GO TOOLCHAIN GATE (differs from ADO on purpose)
+# GO TOOLCHAIN GATE (deliberately different)
 #   Trivy and Grype both report Go standard-library CVEs with severity UNKNOWN,
 #   because the Go security team does not publish CVSS scores. A plain
 #   "severity: CRITICAL,HIGH" filter therefore drops them silently — which is
-#   what ADO does today. Remediating a stdlib CVE is a one-line bump of the "go"
-#   directive in go.mod, so this workflow scans every severity and gates on any
-#   stdlib finding regardless of score, printing the Go version that fixes it.
+#   what the old pipeline does today. Remediating a stdlib CVE is a one-line
+#   bump of the "go" directive in go.mod, so this workflow scans every severity
+#   and gates on any stdlib finding regardless of score, printing the Go
+#   version that fixes it.
 #
 # Deferred: cosign signing, SLSA provenance, SBOM (separate story).
 
@@ -84,7 +85,7 @@ jobs:
       - name: Unit tests
         run: go test -race ./...
 
-      # T14 — call-graph-aware Go vulnerability analysis. Not present in ADO.
+      # T14 — call-graph-aware Go vulnerability analysis. New here.
       # Unlike Trivy/Grype this reports whether the vulnerable symbol is
       # actually reachable, and it always names the fixing Go version.
       # Keep this version current: govulncheck fails with an internal error on
@@ -213,7 +214,7 @@ jobs:
           # The cache saves ~30s; the job is not worth that risk.
           cache: false
 
-      # ADO: "Run GoReleaser Build (No Publish)".
+      # Build only, never publish.
       # --snapshot builds the binary and the Docker image locally; it cannot push.
       - name: GoReleaser build (snapshot, no publish)
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
@@ -228,7 +229,7 @@ jobs:
           docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | grep outsystemscc
           docker image inspect "$IMAGE_REF" --format 'id={{.Id}} created={{.Created}}'
 
-      # ADO: "Download and Run Trivy Scan" — scans the LOCAL image, never pulls.
+      # Scans the LOCAL image, never pulls.
       # No severity filter here on purpose: Go stdlib CVEs carry severity
       # UNKNOWN and would be dropped before we ever saw them. Filtering and
       # gating are done by the steps below, from the full JSON.
@@ -264,7 +265,7 @@ jobs:
         if: always()
         run: ./scripts/scan-report.sh report trivy trivy.json "$IMAGE_REF"
 
-      # ADO: "Setup Grype and Run Scan". .grype.yaml at repo root is picked up
+      # .grype.yaml at repo root is picked up
       # automatically by grype, so the suppression list applies without a flag.
       # severity-cutoff only sets the scanner's own fail threshold; the JSON
       # still contains every severity, so the report step filters it.
@@ -308,10 +309,9 @@ jobs:
         if: always()
         run: ./scripts/scan-report.sh report grype grype.json "$IMAGE_REF"
 
-      # ADO: "Check Trivy Vulnerabilities" / "Check Grype Vulnerabilities".
-      # In ADO these used continueOnError + ##vso[task.setvariable] flags, with
-      # the publish step gated on those variables. Here a failing step simply
-      # stops the job, so no flag plumbing is needed.
+      # The gate. Previously these set build variables that the publish step was
+      # conditioned on; here a failing step simply stops the job, so no flag
+      # plumbing is needed.
       #
       # This is the SAME script release.yml runs before it pushes, so the gate
       # that blocks a PR is the gate that blocks a publish.

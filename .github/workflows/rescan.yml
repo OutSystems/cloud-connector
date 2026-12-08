@@ -1,21 +1,21 @@
 # Six-hourly rescan of the PUBLISHED image — RDODCP-1463 (Phase 3)
 #
-# Replaces the second half of the ADO nightly job. In ADO this is not a separate
+# Replaces the second half of the nightly job. Previously this was not a separate
 # pipeline: daily_scan_published_images.yaml is appended as extra steps to
 # publish_image.yaml, which runs on a 00:00 cron. After publishing, it pulls the
 # already-published image back from GHCR and rescans it, because a CVE
 # disclosed after release makes a previously clean image vulnerable without
 # anything in the repo changing.
 #
-# Differences from ADO, deliberate:
-#   * No Wiz (threat model: wizcli needs a client id and secret).
+# Deliberate differences from the previous pipeline:
+#   * No central scanner (threat model: its CLI needs a client id and secret).
 #   * Every SIX HOURS, not daily. P16 (added by the AppSec review) is the
 #     reconnaissance window on published SBOMs and provenance: an attacker
 #     reads the exact dependency versions we publish and targets a newly
 #     disclosed CVE before a rescan notices. The agreed mitigation raises the
 #     cadence from daily to 6-hourly, so that is what this runs at.
-#   * The run FAILS on a finding, where ADO's daily scan only alerted. Slack
-#     is kept as well, in ADO's format, but it is the SECOND signal: the first
+#   * The run FAILS on a finding, where the old daily scan only alerted. Slack
+#     is kept as well, in the same format, but it is the SECOND signal: the first
 #     is a red Actions tab and GitHub's own watcher email, neither of which
 #     can be lost to a webhook outage or a rotated URL.
 #   * Reports are printed in the log, not saved as artifacts. SARIF goes to
@@ -29,17 +29,16 @@
 #
 # SLACK ALERTING (T11 / Q6) — NO REPOSITORY SECRET
 #
-#   Requirement: match ADO. Alert ONLY when a scanner finds CRITICAL or HIGH,
-#   with the counts in the message. A clean scan says nothing. ADO does this
-#   with a SLACK_WEBHOOK_URL from its `slack-secrets` variable group; we do not
-#   want that secret in a public repo.
+#   Requirement: unchanged. Alert ONLY when a scanner finds CRITICAL or HIGH,
+#   with the counts in the message. A clean scan says nothing. That used to be
+#   done with a stored webhook URL; we do not want that secret in a public repo.
 #
 #   HOW THIS WORKS WITHOUT ONE
 #   Slack's GitHub app notifies on ISSUES by default, and an issue only exists
 #   if we create one. So the workflow does not notify on the run -- it opens an
 #   issue when, and only when, a scanner finds CRITICAL/HIGH:
 #
-#     no CRITICAL/HIGH  ->  no issue  ->  Slack silent          (ADO parity)
+#     no CRITICAL/HIGH  ->  no issue  ->  Slack silent          (unchanged)
 #     CRITICAL/HIGH     ->  an issue  ->  Slack gets the title
 #
 #   We write the title, so the counts and the image name travel with it. Runs
@@ -75,7 +74,7 @@
 #   rather than letting anything infer a target.
 #
 #   PUBLIC-REPO DISCLOSURE
-#   The issue carries only what ADO's Slack message already carries -- severity
+#   The issue carries only what the old Slack message already carries -- severity
 #   COUNTS and the image reference -- and no CVE identifiers. Per-CVE detail
 #   stays in the run log, the job summary and the SARIF, which are public under
 #   this model anyway.
@@ -97,7 +96,7 @@ name: Rescan published image
 
 on:
   schedule:
-    # Every 6 hours (02:17, 08:17, 14:17, 20:17 UTC) — P16. ADO ran once at
+    # Every 6 hours (02:17, 08:17, 14:17, 20:17 UTC) — P16. Previously once at
     # 00:00. The :17 offset avoids GitHub's top-of-hour scheduling queue, where
     # cron jobs are routinely delayed or dropped under load.
     - cron: '17 */6 * * *'
@@ -161,7 +160,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
 
-      # ADO: "Daily Scan - Pull Published Image". Scanning the pulled image
+      # Scanning the pulled image
       # rather than the registry reference is what makes this a check of what
       # consumers actually run.
       - name: Pull the published image
@@ -256,7 +255,7 @@ jobs:
 
 
       # T11 / Q6 — see release.yml and alert() in scripts/scan-report.sh.
-      # No context label: ADO's nightly messages say "Trivy Scan Failed" with
+      # No context label: the old nightly messages say "Trivy Scan Failed" with
       # no "(Build-time)" suffix, and this is the scan that corresponds to it.
       - name: Alert on Trivy findings
         if: always()

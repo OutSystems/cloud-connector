@@ -1,6 +1,6 @@
 # Grype config — Chisel
 #
-# Moved from the private rd-PaaS pipeline repo as part of RDODCP-1463.
+# Moved into this repository as part of RDODCP-1463.
 # Grype auto-discovers .grype.yaml in the working directory, so this applies to
 # both local runs and the CI scan without needing a -c flag.
 #

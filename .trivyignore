@@ -1,6 +1,6 @@
 # Trivy ignore file — Chisel
 #
-# Moved from the private rd-PaaS pipeline repo as part of RDODCP-1463.
+# Moved into this repository as part of RDODCP-1463.
 # Keeping it here makes every suppression publicly auditable (threat model T12).
 #
 # Governance: every entry needs a Jira reference, a written justification and a

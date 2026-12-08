@@ -126,7 +126,7 @@ report_trivy() {
   echo " TRIVY — ${image}"
   echo "=============================================================================="
 
-  # ADO parity: its "Check Trivy Vulnerabilities" task printed the package count
+  # Parity with the old task, which printed the package count
   # and a count per severity. Everything below CRITICAL/HIGH is informational;
   # only CRITICAL/HIGH (and Go stdlib, any severity) gate the build.
   jq -r "${JQ_PAD}"'
@@ -292,20 +292,20 @@ gate() {
 #
 # T11 / Q6 — alerting with NO REPOSITORY SECRET.
 #
-# ADO posts to Slack from a SLACK_WEBHOOK_URL in its `slack-secrets` variable
+# The previous pipeline posted to Slack from a webhook URL held in a secret
 # group, ONLY when a scanner found CRITICAL/HIGH, with the counts inline. We
 # want that behaviour on a PUBLIC repo without carrying the webhook.
 #
 # Slack's GitHub app is the no-secret channel, but subscribing to `workflows`
-# does not reproduce ADO: it has no documented failure-only filter, so it posts
-# a card on every run (ADO posts on none), and its message format is fixed so
+# does not reproduce that: it has no documented failure-only filter, so it posts
+# a card on every run (the old job posts on none), and its message format is fixed so
 # it cannot carry counts or the image name.
 #
 # So we do not notify on the RUN. We open an ISSUE, and let the app's `issues`
 # feature — which is on by DEFAULT — carry it to Slack. An issue only exists if
 # we create one, so:
 #
-#     no CRITICAL/HIGH  ->  no issue   ->  Slack is silent     (ADO parity)
+#     no CRITICAL/HIGH  ->  no issue   ->  Slack is silent     (unchanged)
 #     CRITICAL/HIGH     ->  an issue   ->  Slack gets the title
 #
 # and because WE write the title, the counts and the image name travel with it.
@@ -313,7 +313,7 @@ gate() {
 # nothing to leak, and forks inherit a workflow that needs no secret.
 #
 # PUBLIC-REPO DISCLOSURE. The issue is public. It deliberately carries only
-# what ADO's Slack message already carries -- severity COUNTS and the image
+# what the old Slack message already carries -- severity COUNTS and the image
 # reference -- and no CVE identifiers. The per-CVE detail stays in the run log,
 # the job summary and the SARIF, all of which are already public under this
 # model (the threat model's whole premise is that a customer can read the build
@@ -325,7 +325,7 @@ gate() {
 # opening another, so a CVE that stays unfixed does not produce four issues a
 # day from the rescan. When a later scan comes back clean, the issue is closed
 # with a comment -- which the app also reports, so the channel sees the
-# resolution as well as the alarm. ADO re-posted every night and never said
+# resolution as well as the alarm. The old job re-posted nightly and never said
 # when it stopped.
 #
 # This function NEVER fails the caller. Alerting is not a gate: `gate` has
@@ -443,7 +443,7 @@ alert() {
     return 0
   fi
 
-  # ---- ADO's exact phrasing: "*N* Critical, *M* High", zero counts omitted --
+  # ---- Existing phrasing: "*N* Critical, *M* High", zero counts omitted ----
   local summary=""
   [ "${critical}" -gt 0 ] && summary="${critical} Critical"
   if [ "${high}" -gt 0 ]; then
