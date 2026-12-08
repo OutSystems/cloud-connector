@@ -1,33 +1,14 @@
 #!/usr/bin/env bash
 #
-# Shared vulnerability report + gate for the RDODCP-1463 workflows.
+# Prints Trivy or Grype findings in full and fails on CRITICAL/HIGH.
+# Used by the PR gate, the release gate and the scheduled rescan, so all
+# three apply exactly the same rule.
 #
-# Both ci.yml (build only) and release.yml (build + publish) call this, so the
-# gate that blocks a PR is byte-for-byte the gate that blocks a publish. Keeping
-# it in one file is the point: a release path with its own copy of this logic
-# will eventually drift from CI and ship an image CI would have rejected.
-#
-# Usage:
-#   scan-report.sh report trivy <trivy.json> <image-ref> [go.mod]
-#   scan-report.sh report grype <grype.json> <image-ref> [go.mod]
-#   scan-report.sh gate   <trivy.json> <grype.json>
-#   scan-report.sh alert  <trivy|grype> <report.json> <image-ref> [context] [run-url]
-#
-# Gating policy:
-#   * any CRITICAL or HIGH finding, from either scanner
-#   * any Go stdlib finding at ANY severity. Go stdlib CVEs are published
-#     without a CVSS score, so both scanners label them UNKNOWN and a plain
-#     CRITICAL/HIGH filter drops them silently. Remediation is a one-line bump
-#     of the "go" directive in go.mod, so there is no reason to tolerate them.
-#
-# Run it locally against saved reports exactly as CI does — no runner needed.
 
 set -euo pipefail
 
 die() { echo "scan-report: $*" >&2; exit 2; }
 
-# Shared jq prelude: fixed-width column padding, so Trivy and Grype print in
-# one identical format.
 JQ_PAD='
   def pad($s; $n): ($s | tostring)[0:$n] as $t
     | $t + ((" " * ($n - ($t | length))) // "");
@@ -43,19 +24,6 @@ go_directive() {
   [ -f "${gomod}" ] && awk '/^go /{print $2; exit}' "${gomod}" || echo "unknown"
 }
 
-# --------------------------------------------------------- step summary ------
-#
-# T11 / Q6, the no-secret branch. We do NOT post to Slack from the workflow;
-# the channel is subscribed through Slack's GitHub app instead, which holds no
-# credential in this repository. The cost of that choice is that the Slack card
-# carries no severity counts -- the app's message format is fixed and a
-# workflow cannot add content to it.
-#
-# This recovers most of that. GitHub renders $GITHUB_STEP_SUMMARY at the top of
-# the run page, which is exactly where the Slack card's link lands. So the
-# counts are one click from the notification instead of inside it.
-#
-# Writes nothing outside Actions: GITHUB_STEP_SUMMARY is unset locally.
 step_summary() {
   local scanner="$1" file="$2" image="$3"
 
@@ -66,9 +34,6 @@ step_summary() {
   case "${scanner}" in
     trivy)
       label="Trivy"
-      # `. as $s` is required: inside the inner map(), `.` is rebound to the
-      # vulnerability object, so `== .` would compare a severity to itself and
-      # every count would come out 0.
       jq_counts='[.Results[]?.Vulnerabilities[]?] as $v
         | ["CRITICAL","HIGH","MEDIUM","LOW","UNKNOWN"]
         | map(. as $s | "| \($s) | \($v | map(select((.Severity // "UNKNOWN") == $s)) | length) |")
@@ -126,9 +91,6 @@ report_trivy() {
   echo " TRIVY — ${image}"
   echo "=============================================================================="
 
-  # Parity with the old task, which printed the package count
-  # and a count per severity. Everything below CRITICAL/HIGH is informational;
-  # only CRITICAL/HIGH (and Go stdlib, any severity) gate the build.
   jq -r "${JQ_PAD}"'
     ([.Results[]?.Packages[]?] | length) as $pkgs
     | [ .Results[]?.Vulnerabilities[]? ] as $v
@@ -195,8 +157,6 @@ report_grype() {
   echo " GRYPE — ${image}"
   echo "=============================================================================="
 
-  # Grype's JSON lists only matched packages, not the whole SBOM, so there is no
-  # honest "tested N packages" figure here — only the per-severity counts.
   jq -r "${JQ_PAD}"'
     [ .matches[]? ] as $v
     | [ "  Vulnerability breakdown:" ]
@@ -288,49 +248,6 @@ gate() {
   echo "Gate passed: no CRITICAL/HIGH findings and no Go stdlib findings."
 }
 
-# ------------------------------------------------------------------ alert ----
-#
-# T11 / Q6 — alerting with NO REPOSITORY SECRET.
-#
-# The previous pipeline posted to Slack from a webhook URL held in a secret
-# group, ONLY when a scanner found CRITICAL/HIGH, with the counts inline. We
-# want that behaviour on a PUBLIC repo without carrying the webhook.
-#
-# Slack's GitHub app is the no-secret channel, but subscribing to `workflows`
-# does not reproduce that: it has no documented failure-only filter, so it posts
-# a card on every run (the old job posts on none), and its message format is fixed so
-# it cannot carry counts or the image name.
-#
-# So we do not notify on the RUN. We open an ISSUE, and let the app's `issues`
-# feature — which is on by DEFAULT — carry it to Slack. An issue only exists if
-# we create one, so:
-#
-#     no CRITICAL/HIGH  ->  no issue   ->  Slack is silent     (unchanged)
-#     CRITICAL/HIGH     ->  an issue   ->  Slack gets the title
-#
-# and because WE write the title, the counts and the image name travel with it.
-# All of that runs on GITHUB_TOKEN with `issues: write`. Nothing to rotate,
-# nothing to leak, and forks inherit a workflow that needs no secret.
-#
-# PUBLIC-REPO DISCLOSURE. The issue is public. It deliberately carries only
-# what the old Slack message already carries -- severity COUNTS and the image
-# reference -- and no CVE identifiers. The per-CVE detail stays in the run log,
-# the job summary and the SARIF, all of which are already public under this
-# model (the threat model's whole premise is that a customer can read the build
-# and the scan). This keeps the alert from being a more discoverable, indexable
-# restatement of which unpatched CVEs are in the shipped image.
-#
-# RE-ALERT POLICY. One open issue per scanner per image, identified by a marker
-# in the body. While it is open, later findings COMMENT on it instead of
-# opening another, so a CVE that stays unfixed does not produce four issues a
-# day from the rescan. When a later scan comes back clean, the issue is closed
-# with a comment -- which the app also reports, so the channel sees the
-# resolution as well as the alarm. The old job re-posted nightly and never said
-# when it stopped.
-#
-# This function NEVER fails the caller. Alerting is not a gate: `gate` has
-# already decided by the time this runs. A GitHub API hiccup must not turn a
-# passing build red, nor a failing build green.
 alert() {
   local scanner="$1" file="$2" image="$3" context="${4:-}" url="${5:-}"
 
@@ -347,21 +264,6 @@ alert() {
     return 0
   fi
 
-  # ---------------------------------------------------------------------
-  # PIN THE REPOSITORY. This is not belt-and-braces, it is the fix for a
-  # real incident found while testing this function.
-  #
-  # `gh issue create` with no --repo infers the repo from the checkout, and
-  # when the inferred repo is a FORK WITH ISSUES DISABLED it silently
-  # REDIRECTS to the upstream parent and files the issue there. Testing this
-  # against a fork with Issues disabled opened an issue on the public
-  # that upstream tracker. A fork with
-  # has_issues=false, so without this every vulnerability alert would have
-  # been published to a third party's public tracker.
-  #
-  # So: every gh call below passes --repo explicitly, and we refuse outright
-  # rather than let anything infer a target.
-  # ---------------------------------------------------------------------
   local repo="${GH_REPO:-${GITHUB_REPOSITORY:-}}"
   if [ -z "${repo}" ]; then
     echo "alert: GITHUB_REPOSITORY is not set — refusing to let gh infer a repository. Skipping." >&2
@@ -371,7 +273,7 @@ alert() {
   local has_issues
   has_issues=$(gh api "repos/${repo}" --jq '.has_issues' 2>/dev/null || echo "")
   if [ "${has_issues}" != "true" ]; then
-    echo "::warning::Issues are disabled on ${repo}, so the vulnerability alert cannot be filed and Slack will not be notified. Enable Issues on the repository, or switch T11 to the webhook option. The gate result itself is unaffected."
+    echo "::warning::Issues are disabled on ${repo}, so the vulnerability alert cannot be filed and Slack will not be notified. Enable Issues on the repository, or switch to the webhook option. The gate result itself is unaffected."
     return 0
   fi
 
@@ -393,44 +295,22 @@ alert() {
   case "${critical}" in ''|*[!0-9]*) critical=0 ;; esac
   case "${high}"     in ''|*[!0-9]*) high=0 ;; esac
 
-  # The dedup key. Kept out of the title so that changing counts does not open
-  # a second issue for the same scanner and image.
   local marker="<!-- vuln-alert:${scanner}:${image} -->"
 
-  # The label must exist before it can be filtered on OR attached, so create
-  # it first and idempotently.
   gh label create vulnerability-alert --repo "${repo}" \
     --color B60205 --description "Opened automatically by a Trivy/Grype gate failure" \
     >/dev/null 2>&1 || true
 
-  # Collect EVERY open issue carrying this marker, not just one.
-  #
-  # Two things learned by testing, both encoded here:
-  #
-  #   1. No `| head -1`. With `set -o pipefail`, head closing the pipe sends
-  #      SIGPIPE to gh, the pipeline exits non-zero, and the `|| existing=""`
-  #      fallback discards a result that WAS found -- so every run opened a
-  #      duplicate. jq does the limiting instead.
-  #   2. GitHub's issue list is eventually consistent: an issue created
-  #      seconds earlier may not appear yet, which can still produce a
-  #      duplicate. At this workflow's real cadence (6h) that cannot happen,
-  #      but the close path below handles ALL matches rather than one, so any
-  #      duplicate that does appear is cleaned up on the next clean scan
-  #      instead of lingering.
   local existing=""
   existing=$(gh issue list --repo "${repo}" --state open --label vulnerability-alert \
                --limit 100 --json number,body \
                --jq "[.[] | select(.body | contains(\"${marker}\")) | .number] | sort | .[]" \
                2>/dev/null) || existing=""
 
-  # ---- clean scan: close anything still open, then stop --------------------
   if [ "${critical}" -eq 0 ] && [ "${high}" -eq 0 ]; then
     echo "alert: ${label} found no CRITICAL/HIGH on ${image} — nothing to alert."
     local n state
     for n in ${existing}; do
-      # Re-read the issue itself rather than trusting the list, which lags by
-      # a few seconds. Without this a back-to-back clean scan "closes" an
-      # already-closed issue and posts a second resolution comment to Slack.
       state=$(gh issue view "${n}" --repo "${repo}" --json state --jq .state 2>/dev/null || echo "")
       [ "${state}" = "OPEN" ] || continue
       echo "alert: closing #${n} — the finding is gone."
@@ -443,7 +323,6 @@ alert() {
     return 0
   fi
 
-  # ---- Existing phrasing: "*N* Critical, *M* High", zero counts omitted ----
   local summary=""
   [ "${critical}" -gt 0 ] && summary="${critical} Critical"
   if [ "${high}" -gt 0 ]; then
@@ -465,7 +344,6 @@ alert() {
            "${marker}" "${heading}" "${image}" "${suffix}" "${summary}" "${label}" "${url}")
 
   if [ -n "${existing}" ]; then
-    # Comment on the oldest; any duplicate gets closed by the next clean scan.
     local oldest
     oldest=$(printf '%s\n' ${existing} | sed -n '1p')
     echo "alert: #${oldest} is already open for ${label}/${image} — commenting instead of opening another."
@@ -499,7 +377,6 @@ case "${1:-}" in
       grype) report_grype "${file}" "${image}" "${godir}" ;;
       *)     die "unknown scanner '${scanner}' (expected trivy or grype)" ;;
     esac
-    # Same data, rendered into the run page. No-op outside Actions.
     step_summary "${scanner}" "${file}" "${image}"
     ;;
   gate)
@@ -508,7 +385,6 @@ case "${1:-}" in
     gate "$2" "$3"
     ;;
   alert)
-    # Deliberately tolerant: a bad invocation warns and exits 0. See alert().
     scanner="${2:-}"; file="${3:-}"; image="${4:-unknown image}"
     context="${5:-}"; url="${6:-}"
     if [ -z "${scanner}" ] || [ -z "${file}" ]; then

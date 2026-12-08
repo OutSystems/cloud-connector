@@ -1,36 +1,7 @@
-# Cloud Connector release — RDODCP-1463
-#
-# Publishes to ghcr.io/outsystems/outsystemscc on a tag push. Replaces the publish
-# half of the pipeline this repository used before (RDODCP-1463).
-#
-# Trigger: a tag of the form v<semver>, e.g. v2.1.4 — this repository's existing
-#   convention, unchanged. GoReleaser derives the version from the tag and
-#   names the archives exactly as they are named today.
-#
-# Publishes TWO artifacts, both only after the vulnerability gate:
-#   1. the container image, to ghcr.io/outsystems/outsystemscc, tagged
-#      :<version> AND :latest
-#   2. a GitHub Release badged Latest, carrying the linux archives,
-#      checksums.txt and an SPDX SBOM:
-#        outsystemscc_<version>_linux_386.tar.gz
-#        outsystemscc_<version>_linux_amd64.tar.gz
-#        outsystemscc_<version>_linux_arm64.tar.gz
-#        checksums.txt
-#        outsystemscc_<version>_sbom.spdx.json
-#
-# Order of operations IMPROVES on the pipeline it replaces, which builds what
-# it scans with `goreleaser release --snapshot --clean`, then publishes with
-# `goreleaser release --clean` -- and --clean wipes dist/ and rebuilds, so the
-# image and the archives it uploads are NOT the ones it scanned. Here GoReleaser
-# runs ONCE with --skip=publish; everything published afterwards comes out of
-# that single dist/ directory, and the published digest is asserted equal to the
-# digest that passed the gate. Nothing is rebuilt, and nothing is published that
-# the gate would have rejected.
-#
-# SCOPE NOTE. GITHUB_TOKEN's `packages: write` is REPO-scoped, not
-# package-scoped: any job in this repo holding it can write to every package
-# this repo has write access to. The "Push images" step therefore refuses to
-# push any ref outside ${PACKAGE} as a hard stop.
+# Release: build once, scan, then publish that exact image.
+# The image is built locally, gated on Trivy and Grype, and only then
+# pushed -- nothing is rebuilt after the scan.
+
 
 name: Release
 
@@ -53,19 +24,8 @@ jobs:
   release:
     name: Build, scan, publish to outsystemscc
     runs-on: ubuntu-latest
-    # Phase 5 cutover control. The Environment carries the protection rules —
-    # required reviewers and a deployment-branch policy — so the approval is
-    # enforced by GitHub at the job boundary, BEFORE any step holding
-    # packages: write runs. A protection rule on the branch cannot do this:
-    # by the time a tag is pushed the decision to publish has already been
-    # made. This is the gate a human actually stands at.
     environment: release
     permissions:
-      # Two elevations over the workflow-level `contents: read`, both scoped to
-      # this single job and both sitting behind the release approval:
-      #   contents: write -- create the GitHub Release and upload the archives
-      #   packages: write -- push the image to GHCR
-      #   security-events: write -- upload Trivy/Grype SARIF to code scanning
       contents: write
       packages: write
       security-events: write
@@ -79,15 +39,8 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
-          # cache: false — zizmor [cache-poisoning]. The Go build cache is
-          # writable from a PR branch, and this job's output is the artifact we
-          # scan and (in release.yml) publish. A poisoned cache entry could put
-          # code into the image that no scanner attributes to a source file.
-          # The cache saves ~30s; the job is not worth that risk.
           cache: false
 
-      # --skip=publish builds the binary and the Docker images into the local
-      # daemon and pushes nothing. The push happens after the gate, below.
       - name: GoReleaser build (local only)
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
@@ -109,20 +62,10 @@ jobs:
         env:
           TRIVY_SHOW_SUPPRESSED: 'true'
         with:
-          # 'latest' on purpose. Aqua DELETES old Trivy releases outright
-          # (everything below ~v0.70.0 now 404s), so ANY pin here is a dated
-          # time bomb: it works until the release is removed, then the
-          # installer exits 1 with no error message. trivy-action overrides
-          # setup-trivy's own 'latest' default with a lagging pin, so this
-          # restores it. Note the vulnerability DB is fetched fresh every run
-          # regardless -- floating the binary buys newer detection logic and
-          # parsers, not newer CVE data.
           version: latest
           image-ref: ${{ env.PACKAGE }}:latest
           scan-type: image
           scanners: vuln
-          # NOTE: the input is vuln-type. trivy-action silently IGNORES an
-          # unknown input (it only warns), so 'pkg-types' was a no-op here.
           vuln-type: os,library
           trivyignores: .trivyignore
           format: json
@@ -134,12 +77,6 @@ jobs:
         if: always()
         run: ./scripts/scan-report.sh report trivy trivy.json "${PACKAGE}:latest"
 
-      # Grype has no 'latest' equivalent: scan-action hard-pins a version in
-      # GrypeVersion.js (v6 pinned v0.97.1; v7.4.2 pins v0.118.0, while Grype
-      # itself is already past v0.122). The `grype-version` input takes a
-      # concrete tag, so resolve the newest release at run time and pass it.
-      # The ACTION stays SHA-pinned -- that is the supply-chain control, and it
-      # is unaffected by which scanner binary it then downloads.
       - name: Resolve the latest Grype release
         id: grype-version
         if: always()
@@ -169,28 +106,9 @@ jobs:
         if: always()
         run: ./scripts/scan-report.sh report grype grype.json "${PACKAGE}:latest"
 
-      # Same script, same thresholds as ci.yml. Nothing is pushed past this.
       - name: Gate on CRITICAL/HIGH and Go toolchain
         run: ./scripts/scan-report.sh gate trivy.json grype.json
 
-      # ---------------------------------------------------------------------
-      # Everything from here to "Log in to GHCR" is REPORTING, not gating. All
-      # of it runs with `if: always()` so that a FAILED gate still produces the
-      # alert and the SARIF -- a blocked release is exactly when the evidence
-      # matters most. None of it can turn a failed gate green: these steps do
-      # not run `gate`, and `continue-on-error` only suppresses their own
-      # failure, never an earlier step's.
-      # ---------------------------------------------------------------------
-
-
-
-
-      # T11 / Q6 — alerting with NO repository secret. Opens a GitHub Issue
-      # ONLY when a scanner found CRITICAL/HIGH; Slack's GitHub app carries it
-      # to the channel via its default-on `issues` feature. A clean scan opens
-      # nothing and the channel stays silent, which is the old behaviour.
-      # See alert() in scripts/scan-report.sh for the dedup and
-      # public-disclosure reasoning, and rescan.yml for the Slack setup.
       - name: Alert on Trivy findings
         if: always()
         env:
@@ -211,14 +129,6 @@ jobs:
           version=$(jq -r .version dist/metadata.json 2>/dev/null || echo "${GITHUB_REF_NAME}")
           ./scripts/scan-report.sh alert grype grype.json "${PACKAGE}:${version}" "Build-time" "${RUN_URL}"
 
-      # T10 / T13. SARIF into GitHub code scanning is the finding HISTORY that
-      # partly replaces what the central scanner provided -- per-finding first-seen,
-      # fixed-at and dismissal, queryable per repo. Q2 asks security whether
-      # this plus SBOM ingestion is sufficient; shipping it makes that question
-      # concrete rather than hypothetical.
-      #
-      # `trivy convert` reuses the JSON report already on disk, so this costs
-      # no second scan and no second DB fetch.
       - name: Convert the Trivy report to SARIF
         if: always()
         continue-on-error: true
@@ -235,9 +145,6 @@ jobs:
           trivy convert --format sarif --output trivy.sarif trivy.json
           echo "wrote trivy.sarif ($(wc -c < trivy.sarif) bytes)"
 
-      # Grype has no convert subcommand, so this is a second scan-action run.
-      # The Grype binary and its DB are both already cached from the first run,
-      # so it is seconds, not a full rescan.
       - name: Grype scan (SARIF output)
         if: always()
         continue-on-error: true
@@ -250,11 +157,6 @@ jobs:
           output-file: grype.sarif
           fail-build: false
 
-      # continue-on-error on both uploads is load-bearing, not defensive
-      # habit: code scanning on a PRIVATE repo requires GitHub Advanced
-      # Security, so this 403s on a private repository. On a public one it is
-      # free and will succeed. Failing the release for
-      # a reporting upload would be the wrong trade in either case.
       - name: Upload the Trivy SARIF to code scanning
         if: always()
         continue-on-error: true
@@ -271,16 +173,6 @@ jobs:
           sarif_file: grype.sarif
           category: grype
 
-      # T13. An SPDX SBOM of the image that just passed the gate, attached to
-      # the Release below. This is the artifact the internal asset inventory
-      # ingests in place of the central scan, so it must describe the PUBLISHED
-      # image, not a rebuild -- hence it is generated here, from the same local
-      # image the scanners read, before anything is pushed.
-      #
-      # UNSIGNED for now. Signing (cosign keyless) is a separate story and the
-      # threat model expects it; see T8/T9. An unsigned SBOM still answers
-      # "what is in this image", which is what Q2 is about. It does not yet
-      # answer "prove this SBOM came from us".
       - name: Generate the SPDX SBOM
         continue-on-error: true
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
@@ -297,10 +189,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
 
-      # Parity with the old pipeline, which set a skipRelease flag so a
-      # published tag is never overwritten. It skipped
-      # silently; this fails loudly instead, because a silent skip reads like a
-      # successful publish. `latest` is excluded on purpose — it must move.
+      # A published tag is never republished.
       - name: Refuse to overwrite an existing version tag or Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -313,8 +202,6 @@ jobs:
             exit 1
           fi
 
-          # Same rule for the Release. gh would fail on a duplicate anyway, but
-          # it would fail AFTER the image push, leaving a half-published state.
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             echo "::error::Release ${GITHUB_REF_NAME} already exists. Releases are immutable — bump the tag instead of re-running."
             exit 1
@@ -322,9 +209,6 @@ jobs:
 
           echo "${PACKAGE}:${version} and release ${GITHUB_REF_NAME} are both unpublished — proceeding."
 
-      # Pushes exactly what GoReleaser built, read back from its own manifest.
-      # The allow-list is a hard stop: if goreleaser.yml is ever edited to
-      # point somewhere else, this fails instead of writing to that package.
       - name: Push images to outsystemscc
         run: |
           set -euo pipefail
@@ -344,14 +228,7 @@ jobs:
             docker push "${img}"
           done
 
-      # Asserts, rather than prints. RepoDigests is the manifest digest docker
-      # recorded when it pushed the image we scanned; imagetools asks the
-      # registry what the tag resolves to NOW. If they differ, something
-      # overwrote the tag between our push and this check, and the gate result
-      # no longer describes what is in the package.
-      #
-      # This is what makes "what we scanned is what we shipped" verifiable
-      # with a single registry — no candidate/released split needed.
+      # Asserts the pushed digest equals the digest that was scanned.
       - name: Verify the published image is the image that passed the gate
         run: |
           set -euo pipefail
@@ -370,32 +247,11 @@ jobs:
           fi
           echo "Digest match confirmed."
 
-          # Smoke test: prove the binary in the image actually executes and links.
-          # This CLI uses stdlib `flag` and registers no --version, so --help is
-          # used instead and its EXIT CODE IS IGNORED on purpose -- stdlib flag
-          # returns non-zero for --help. We are asserting that it runs, not that
-          # it succeeds. The image is distroless, so there is no shell to fall
-          # back on if the binary itself is broken.
           set +e
           smoke=$(docker run --rm "${PACKAGE}:${version}" --help 2>&1)
           set -e
           printf '%s\n' "${smoke}" | head -5
 
-      # Creates the GitHub Release from the archives GoReleaser built and
-      # checksummed BEFORE the gate ran. Nothing is rebuilt: these are the same
-      # files that were on disk when the image built from the same compilation
-      # passed Trivy and Grype. `gh release create` is used here instead of a
-      # second GoReleaser run precisely so that a rebuild is not possible —
-      # that rebuild is the defect in the pipeline this workflow replaces.
-      #
-      # --latest, never --prerelease. A pre-release CANNOT be marked latest
-      # (GitHub returns 422 "Latest release cannot be draft or prerelease"),
-      # and while every release is a pre-release the repository has no latest
-      # release at all: GET /releases/latest returns 404, so any consumer
-      # asking GitHub for the newest version gets nothing. The container image
-      # already carries both :<version> and :latest via
-      # goreleaser.yml dockers.image_templates; this keeps the Release
-      # consistent with the image.
       - name: Create the GitHub Release with the linux archives
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -407,9 +263,6 @@ jobs:
           [ "${#archives[@]}" -gt 0 ] || { echo "::error::GoReleaser produced no archives"; exit 1; }
           [ -f dist/checksums.txt ] || { echo "::error::dist/checksums.txt is missing"; exit 1; }
 
-          # The SBOM step is continue-on-error, so attach it only if it exists.
-          # A missing SBOM is a warning, not a failed release: the image and
-          # the binaries have both already passed the gate at this point.
           extra=()
           if [ -f sbom.spdx.json ]; then
             cp sbom.spdx.json "dist/outsystemscc_${version}_sbom.spdx.json"

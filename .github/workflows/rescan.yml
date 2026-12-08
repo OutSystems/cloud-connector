@@ -1,104 +1,12 @@
-# Six-hourly rescan of the PUBLISHED image — RDODCP-1463 (Phase 3)
-#
-# Replaces the second half of the nightly job. Previously this was not a separate
-# pipeline: daily_scan_published_images.yaml is appended as extra steps to
-# publish_image.yaml, which runs on a 00:00 cron. After publishing, it pulls the
-# already-published image back from GHCR and rescans it, because a CVE
-# disclosed after release makes a previously clean image vulnerable without
-# anything in the repo changing.
-#
-# Deliberate differences from the previous pipeline:
-#   * No central scanner (threat model: its CLI needs a client id and secret).
-#   * Every SIX HOURS, not daily. P16 (added by the AppSec review) is the
-#     reconnaissance window on published SBOMs and provenance: an attacker
-#     reads the exact dependency versions we publish and targets a newly
-#     disclosed CVE before a rescan notices. The agreed mitigation raises the
-#     cadence from daily to 6-hourly, so that is what this runs at.
-#   * The run FAILS on a finding, where the old daily scan only alerted. Slack
-#     is kept as well, in the same format, but it is the SECOND signal: the first
-#     is a red Actions tab and GitHub's own watcher email, neither of which
-#     can be lost to a webhook outage or a rotated URL.
-#   * Reports are printed in the log, not saved as artifacts. SARIF goes to
-#     code scanning instead, which keeps per-finding history (T13).
-#
-# ⚠ TRIGGER LIMITS — read before expecting this to fire ⚠
-#   `schedule`, `workflow_dispatch` and `repository_dispatch` ALL require the
-#   workflow file to be on the DEFAULT branch (main). While this lives only on
-#   RDODCP-1463 it can be exercised by the `push` trigger below and nothing
-#   else. The scheduled run starts only once this is merged to main.
-#
-# SLACK ALERTING (T11 / Q6) — NO REPOSITORY SECRET
-#
-#   Requirement: unchanged. Alert ONLY when a scanner finds CRITICAL or HIGH,
-#   with the counts in the message. A clean scan says nothing. That used to be
-#   done with a stored webhook URL; we do not want that secret in a public repo.
-#
-#   HOW THIS WORKS WITHOUT ONE
-#   Slack's GitHub app notifies on ISSUES by default, and an issue only exists
-#   if we create one. So the workflow does not notify on the run -- it opens an
-#   issue when, and only when, a scanner finds CRITICAL/HIGH:
-#
-#     no CRITICAL/HIGH  ->  no issue  ->  Slack silent          (unchanged)
-#     CRITICAL/HIGH     ->  an issue  ->  Slack gets the title
-#
-#   We write the title, so the counts and the image name travel with it. Runs
-#   on GITHUB_TOKEN with `issues: write`. Nothing to rotate, nothing to leak,
-#   and forks inherit a workflow that needs no secret.
-#
-#   Channel setup, once:
-#
-#     /github subscribe OutSystems/cloud-connector
-#
-#   `issues` is on by default, so no filter is needed. Add
-#   `/github unsubscribe OutSystems/cloud-connector pulls commits releases deployments`
-#   if only vulnerability alerts are wanted in that channel.
-#
-#   ⚠ PREREQUISITE: ISSUES MUST BE ENABLED ON THE REPOSITORY ⚠
-#   This repository is NOT a fork, so Issues are already enabled and nothing
-#   needs changing here. Two things to know anyway:
-#
-#     1. If Issues are ever turned off, alert() refuses and logs a warning.
-#        The gate still blocks; only the notification is lost. Nothing fails.
-#     2. Issues on a PUBLIC repo are an inbound channel from the internet. For
-#        a project deliberately run as true open source that is wanted -- and
-#        SECURITY.md points vulnerability reports at private disclosure rather
-#        than at this tracker.
-#
-#   WHY EVERY gh CALL IN alert() PASSES --repo
-#   Found the hard way. `gh issue create` with no --repo infers the repository
-#   from the checkout, and when that repository is a fork WITH ISSUES DISABLED
-#   it silently REDIRECTS to the upstream parent -- during testing that filed
-#   an issue on a third party's public tracker. It does not apply to this
-#   repository, which is not a fork, but every gh call is pinned to
-#   $GITHUB_REPOSITORY anyway and alert() refuses outright if Issues are off,
-#   rather than letting anything infer a target.
-#
-#   PUBLIC-REPO DISCLOSURE
-#   The issue carries only what the old Slack message already carries -- severity
-#   COUNTS and the image reference -- and no CVE identifiers. Per-CVE detail
-#   stays in the run log, the job summary and the SARIF, which are public under
-#   this model anyway.
-#
-#   IF THIS IS NOT ACCEPTABLE, Q6's fallback is a dedicated single-channel
-#   incoming webhook as a repo secret. That is exactly the decision Q6 puts to
-#   security.
-#
-#   Two further caveats on main:
-#     1. GitHub disables scheduled workflows in a public repository after 60
-#        days with no repository activity. Chisel is quiet for long stretches,
-#        so confirm after the first 60-day gap that it is still enabled.
-#     2. This repo is a fork. Confirm the first scheduled run actually fires;
-#        if it does not, drive it from an internal scheduler via
-#        repository_dispatch (type: rescan-published-image), which is why that
-#        trigger is wired up here.
+# Rescans the published image on a schedule, so a CVE disclosed after
+# release is still found. A CRITICAL/HIGH finding opens an issue, which
+# is what reaches Slack -- no webhook secret is needed.
+
 
 name: Rescan published image
 
 on:
   schedule:
-    # Every 6 hours (02:17, 08:17, 14:17, 20:17 UTC) — P16. Previously once at
-    # 00:00. The :17 offset avoids GitHub's top-of-hour scheduling queue, where
-    # cron jobs are routinely delayed or dropped under load.
     - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
@@ -127,11 +35,8 @@ jobs:
       contents: read
       packages: read # harmless on a public package; required if it is ever private
       security-events: write # upload Trivy/Grype SARIF to code scanning
-      issues: write # open the vulnerability alert issue (T11); no secret needed
+      issues: write # open the vulnerability alert issue; no secret needed
     steps:
-      # Checked out for .trivyignore, .grype.yaml, scripts/ and go.mod — the
-      # suppression lists must be the ones under review, not the ones baked
-      # into whatever commit produced the published image.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -143,8 +48,6 @@ jobs:
           set -euo pipefail
           image="${REQUESTED_IMAGE:-${DEFAULT_IMAGE}}"
 
-          # repository_dispatch payloads come from whoever holds a repo-write
-          # token. Pin the blast radius to our own namespace regardless.
           case "${image}" in
             ghcr.io/outsystems/*:*) ;;
             *) echo "::error::refusing to scan '${image}' — only ghcr.io/outsystems/<pkg>:<tag> is allowed"
@@ -160,9 +63,6 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
 
-      # Scanning the pulled image
-      # rather than the registry reference is what makes this a check of what
-      # consumers actually run.
       - name: Pull the published image
         run: |
           set -euo pipefail
@@ -175,20 +75,10 @@ jobs:
         env:
           TRIVY_SHOW_SUPPRESSED: 'true'
         with:
-          # 'latest' on purpose. Aqua DELETES old Trivy releases outright
-          # (everything below ~v0.70.0 now 404s), so ANY pin here is a dated
-          # time bomb: it works until the release is removed, then the
-          # installer exits 1 with no error message. trivy-action overrides
-          # setup-trivy's own 'latest' default with a lagging pin, so this
-          # restores it. Note the vulnerability DB is fetched fresh every run
-          # regardless -- floating the binary buys newer detection logic and
-          # parsers, not newer CVE data.
           version: latest
           image-ref: ${{ env.IMAGE_REF }}
           scan-type: image
           scanners: vuln
-          # NOTE: the input is vuln-type. trivy-action silently IGNORES an
-          # unknown input (it only warns), so 'pkg-types' was a no-op here.
           vuln-type: os,library
           trivyignores: .trivyignore
           format: json
@@ -200,12 +90,6 @@ jobs:
         if: always()
         run: ./scripts/scan-report.sh report trivy trivy.json "$IMAGE_REF"
 
-      # Grype has no 'latest' equivalent: scan-action hard-pins a version in
-      # GrypeVersion.js (v6 pinned v0.97.1; v7.4.2 pins v0.118.0, while Grype
-      # itself is already past v0.122). The `grype-version` input takes a
-      # concrete tag, so resolve the newest release at run time and pass it.
-      # The ACTION stays SHA-pinned -- that is the supply-chain control, and it
-      # is unaffected by which scanner binary it then downloads.
       - name: Resolve the latest Grype release
         id: grype-version
         if: always()
@@ -235,28 +119,10 @@ jobs:
         if: always()
         run: ./scripts/scan-report.sh report grype grype.json "$IMAGE_REF"
 
-      # Same script and thresholds as ci.yml and release.yml. A red run here
-      # means a published image needs rebuilding, not that a PR is bad.
-      #
-      # NOTE: the "bump go.mod" line in the GO TOOLCHAIN section refers to
-      # go.mod at HEAD, which may be newer than the commit that built the
-      # published image. Treat it as "what to build the next image with".
       - name: Gate on CRITICAL/HIGH and Go toolchain
         run: ./scripts/scan-report.sh gate trivy.json grype.json
 
-      # ---------------------------------------------------------------------
-      # Reporting, not gating. `if: always()` so a FAILED gate still files its
-      # SARIF -- which is the whole point of a rescan: the finding arrived
-      # after the image shipped, and the evidence matters most exactly when
-      # the run is red.
-      # ---------------------------------------------------------------------
-
-
-
-
-      # T11 / Q6 — see release.yml and alert() in scripts/scan-report.sh.
-      # No context label: the old nightly messages say "Trivy Scan Failed" with
-      # no "(Build-time)" suffix, and this is the scan that corresponds to it.
+      # The alert is an issue, not a run notification: a clean scan is silent.
       - name: Alert on Trivy findings
         if: always()
         env:
@@ -271,9 +137,6 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: ./scripts/scan-report.sh alert grype grype.json "${IMAGE_REF}" "" "${RUN_URL}"
 
-      # T10 / T13 — see the matching block in release.yml for why these are
-      # continue-on-error (code scanning needs Advanced Security on a private
-      # repo; free on a public repository).
       - name: Convert the Trivy report to SARIF
         if: always()
         continue-on-error: true

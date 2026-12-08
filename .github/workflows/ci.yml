@@ -1,39 +1,7 @@
-# Cloud Connector CI — RDODCP-1463
-#
-# Replaces the build-and-scan half of the pipeline this repository used
-# before (RDODCP-1463).
-#
-# Phase 1 deliberately PUBLISHES NOTHING. GoReleaser runs with --snapshot, so
-# the image is built into the runner's local Docker daemon and never pushed.
-# No registry permission is required and no secret is referenced.
-#
-# Threat model (RDODCP-1462) controls implemented here:
-#   T1  pull_request trigger only; no secrets referenced anywhere in this file
-#   T2  untrusted values never interpolated into run:; actionlint + zizmor gate
-#   T3  every action pinned to a full commit SHA
-#   T5  no PAT — the default GITHUB_TOKEN is read-only here
-#   T7  GitHub-hosted ephemeral runners only
-#   T10 Trivy AND Grype both gate on CRITICAL,HIGH; govulncheck added
-#   T12 .trivyignore / .grype.yaml live in-repo, publicly auditable, and every
-#       suppression they apply is echoed in the job log (nothing hides silently)
-#   T13 findings are printed IN FULL in the job log — package, installed
-#       version and fixed version. No SARIF upload, no artifact upload.
-#       NOTE: on a public repo the job log is world-readable, so unfixed
-#       CRITICAL/HIGH CVEs in this image are disclosed the moment CI runs.
-#       Accepted deliberately: every finding here concerns a public base image
-#       or a public Go module, and the gate blocks the build until it is fixed.
-#   T17 no secret material is echoed (the old token-debug steps are NOT ported)
-#
-# GO TOOLCHAIN GATE (deliberately different)
-#   Trivy and Grype both report Go standard-library CVEs with severity UNKNOWN,
-#   because the Go security team does not publish CVSS scores. A plain
-#   "severity: CRITICAL,HIGH" filter therefore drops them silently — which is
-#   what the old pipeline does today. Remediating a stdlib CVE is a one-line
-#   bump of the "go" directive in go.mod, so this workflow scans every severity
-#   and gates on any stdlib finding regardless of score, printing the Go
-#   version that fixes it.
-#
-# Deferred: cosign signing, SLSA provenance, SBOM (separate story).
+# CI: unit tests, workflow lint, and a build + vulnerability gate.
+# The image is built locally with --snapshot; nothing is published.
+# Trivy and Grype must both pass before a pull request can merge.
+
 
 name: CI
 
@@ -44,14 +12,9 @@ on:
       - 'RDODCP-**'
   push:
     branches:
-      # main is built as-is after every squash-merge. Without this, the
-      # commit that actually lands on main has never been built in the
-      # shape it landed in -- only the PR head was.
       - main
       - 'RDODCP-**'
 
-# T5 — read-only. No job needs more: nothing is published and nothing is
-# uploaded to the Security tab.
 permissions:
   contents: read
 
@@ -60,7 +23,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Local-only tag. --snapshot never pushes, so this is not a real package.
   IMAGE_REF: ghcr.io/outsystems/outsystemscc:latest
 
 jobs:
@@ -72,8 +34,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # Installs exactly the version in the go.mod "go" directive, so bumping
-      # that line is what remediates a Go stdlib CVE.
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
@@ -85,13 +45,6 @@ jobs:
       - name: Unit tests
         run: go test -race ./...
 
-      # T14 — call-graph-aware Go vulnerability analysis. New here.
-      # Unlike Trivy/Grype this reports whether the vulnerable symbol is
-      # actually reachable, and it always names the fixing Go version.
-      # Keep this version current: govulncheck fails with an internal error on
-      # a Go release newer than the one it was built against.
-      # if: always() — a failing unit test must not mask a vulnerability
-      # report. These are independent signals and we want both on every run.
       - name: govulncheck
         if: always()
         run: |
@@ -103,7 +56,6 @@ jobs:
           echo "toolchain used to build: $(go version | awk '{print $3}')"
           echo
 
-          # -format json always exits 0, so the gate below is ours to make.
           govulncheck -format json ./... > govulncheck.json
 
           echo "--- Vulnerabilities this code CALLS (build-blocking) -------------------------"
@@ -170,31 +122,16 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # T2 — catches ${{ }} interpolation of untrusted input into run: blocks.
-      # Every workflow is valid YAML, including the disabled promote.yml
-      # placeholder, so both linters run over the whole directory.
       - name: actionlint
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           actionlint -color
 
-      # T3 — fails the build on any action referenced by a mutable tag.
       - name: zizmor
         run: |
           python3 -m pip install --disable-pip-version-check --quiet zizmor==1.32.0
           zizmor --persona=regular .github/workflows/
 
-      # The real control. promote.yml exists UPSTREAM as a 56-line workflow
-      # that retags images to latest/<major>/<major>.<minor> on GHCR and
-      # Docker Hub when a release is published -- with no vulnerability gate
-      # in front of it. We keep the path occupied by an inert placeholder so
-      # that `merge=ours` in .gitattributes has something to bind to and an
-      # upstream sync can never restore the real thing.
-      #
-      # Pinned by content, not just by existence: a checksum catches a
-      # cherry-pick or a hand edit that `merge=ours` would not see. If you
-      # are changing this file deliberately, update the hash here too -- the
-      # build failing is the point.
   build-scan:
     name: Build image + Trivy/Grype gate
     runs-on: ubuntu-latest
@@ -207,15 +144,8 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
-          # cache: false — zizmor [cache-poisoning]. The Go build cache is
-          # writable from a PR branch, and this job's output is the artifact we
-          # scan and (in release.yml) publish. A poisoned cache entry could put
-          # code into the image that no scanner attributes to a source file.
-          # The cache saves ~30s; the job is not worth that risk.
           cache: false
 
-      # Build only, never publish.
-      # --snapshot builds the binary and the Docker image locally; it cannot push.
       - name: GoReleaser build (snapshot, no publish)
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
@@ -229,31 +159,17 @@ jobs:
           docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | grep outsystemscc
           docker image inspect "$IMAGE_REF" --format 'id={{.Id}} created={{.Created}}'
 
-      # Scans the LOCAL image, never pulls.
-      # No severity filter here on purpose: Go stdlib CVEs carry severity
-      # UNKNOWN and would be dropped before we ever saw them. Filtering and
-      # gating are done by the steps below, from the full JSON.
+      # No severity filter here: Go stdlib CVEs are reported UNKNOWN and would
+      # be dropped. The gate step filters the full JSON instead.
       - name: Trivy scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
-          # T12 — keep ignored findings in the report so the log can show what
-          # .trivyignore suppressed instead of silently dropping it.
           TRIVY_SHOW_SUPPRESSED: 'true'
         with:
-          # 'latest' on purpose. Aqua DELETES old Trivy releases outright
-          # (everything below ~v0.70.0 now 404s), so ANY pin here is a dated
-          # time bomb: it works until the release is removed, then the
-          # installer exits 1 with no error message. trivy-action overrides
-          # setup-trivy's own 'latest' default with a lagging pin, so this
-          # restores it. Note the vulnerability DB is fetched fresh every run
-          # regardless -- floating the binary buys newer detection logic and
-          # parsers, not newer CVE data.
           version: latest
           image-ref: ${{ env.IMAGE_REF }}
           scan-type: image
           scanners: vuln
-          # NOTE: the input is vuln-type. trivy-action silently IGNORES an
-          # unknown input (it only warns), so 'pkg-types' was a no-op here.
           vuln-type: os,library
           trivyignores: .trivyignore
           format: json
@@ -265,20 +181,8 @@ jobs:
         if: always()
         run: ./scripts/scan-report.sh report trivy trivy.json "$IMAGE_REF"
 
-      # .grype.yaml at repo root is picked up
-      # automatically by grype, so the suppression list applies without a flag.
-      # severity-cutoff only sets the scanner's own fail threshold; the JSON
-      # still contains every severity, so the report step filters it.
-      # if: always() — a Trivy crash must not rob us of Grype's findings. The
-      # two scanners disagree in both directions (Grype alone sees the zlib
-      # CRITICAL; Trivy alone sees the x/net HIGH), so one dying must never
-      # silently halve our coverage.
-      # Grype has no 'latest' equivalent: scan-action hard-pins a version in
-      # GrypeVersion.js (v6 pinned v0.97.1; v7.4.2 pins v0.118.0, while Grype
-      # itself is already past v0.122). The `grype-version` input takes a
-      # concrete tag, so resolve the newest release at run time and pass it.
-      # The ACTION stays SHA-pinned -- that is the supply-chain control, and it
-      # is unaffected by which scanner binary it then downloads.
+      # Resolved at run time: the action pins a Grype version internally and
+      # old releases are withdrawn upstream.
       - name: Resolve the latest Grype release
         id: grype-version
         if: always()
@@ -309,17 +213,8 @@ jobs:
         if: always()
         run: ./scripts/scan-report.sh report grype grype.json "$IMAGE_REF"
 
-      # The gate. Previously these set build variables that the publish step was
-      # conditioned on; here a failing step simply stops the job, so no flag
-      # plumbing is needed.
-      #
-      # This is the SAME script release.yml runs before it pushes, so the gate
-      # that blocks a PR is the gate that blocks a publish.
-      # if: always() — fails CLOSED. scan-report.sh exits 2 when a report file
-      # is missing, so a scanner that crashed is treated as a failed gate, not
-      # as a pass. Without this the gate is simply SKIPPED when a scan step
-      # fails, which is the one outcome we must never allow to look like "no
-      # findings".
+      # The same script release.yml runs before publishing, so the gate that
+      # blocks a PR is the gate that blocks a release.
       - name: Gate on CRITICAL/HIGH and Go toolchain
         if: always()
         run: ./scripts/scan-report.sh gate trivy.json grype.json
