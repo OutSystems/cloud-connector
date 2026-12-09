@@ -69,7 +69,6 @@ cloud-connector/
 - **Duplicate local ports are rejected**: `validateRemotes` enforces unique local ports across all remote definitions. Two remotes cannot share the same local port even if they point to different hosts.
 - **No inbound firewall rules**: The tool initiates all connections outbound. Never introduce logic that listens on a port or requires inbound connectivity.
 - **Proxy passthrough**: The `--proxy` flag configures both the resty HTTP client (for URL resolution) and the chisel client (for the tunnel). Both must go through the same proxy.
-- **`--hostname` is deprecated**: The flag still exists for backward compatibility but is ignored. It prints a deprecation warning. Do not remove it without a major version bump.
 - **PID file path**: `generatePidFile` writes to the current working directory, not a configurable path. This is intentional for container environments.
 - **No linter config checked in**: `.editorconfig` and `.markdownlint.json` are gitignored. Use `go vet` and `gofmt` as the baseline.
 

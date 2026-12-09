@@ -2,14 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"net/http"
 	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"testing"
+	"time"
 
 	"strings"
 
@@ -203,8 +206,71 @@ func Test_newChiselClient_statusLinesWithoutVerbose(t *testing.T) {
 	}
 }
 
-// undocumentedFlags are defined in client() but intentionally left out of the help.
-var undocumentedFlags = map[string]bool{"hostname": true}
+// TestClientHelperProcess runs client() inside a subprocess started by runClient, because
+// client() exits the process.
+func TestClientHelperProcess(t *testing.T) {
+	args := os.Getenv("CC_TEST_CLIENT_ARGS")
+	if args == "" {
+		t.Skip("only runs as a subprocess of runClient")
+	}
+	client(strings.Split(args, "\n"))
+}
+
+func runClient(t *testing.T, args ...string) (exitCode int, stderr string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClientHelperProcess$")
+	cmd.Env = append(os.Environ(), "CC_TEST_CLIENT_ARGS="+strings.Join(args, "\n"))
+	var errOut bytes.Buffer
+	cmd.Stderr = &errOut
+	err := cmd.Run()
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		return exitErr.ExitCode(), errOut.String()
+	}
+	if err != nil {
+		t.Fatalf("running client subprocess: %v", err)
+	}
+	return 0, errOut.String()
+}
+
+func Test_client_invalidFlags(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		wantExit   int
+		wantStderr string
+	}{
+		{
+			name:       "removed hostname flag",
+			args:       []string{"--hostname", "example.com", "https://127.0.0.1:1", "R:15800:localhost:7000"},
+			wantExit:   2,
+			wantStderr: "flag provided but not defined: -hostname",
+		},
+		{
+			name:       "unknown flag",
+			args:       []string{"--bogus", "https://127.0.0.1:1", "R:15800:localhost:7000"},
+			wantExit:   2,
+			wantStderr: "flag provided but not defined: -bogus",
+		},
+		{
+			name:     "help",
+			args:     []string{"-h"},
+			wantExit: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exit, stderr := runClient(t, tt.args...)
+			if exit != tt.wantExit {
+				t.Errorf("exit code = %d, want %d (stderr %q)", exit, tt.wantExit, stderr)
+			}
+			if !strings.Contains(stderr, tt.wantStderr) {
+				t.Errorf("stderr = %q, want it to contain %q", stderr, tt.wantStderr)
+			}
+		})
+	}
+}
 
 // definedClientFlags returns the names of the flags registered in client().
 func definedClientFlags(t *testing.T) []string {
@@ -245,9 +311,6 @@ func definedClientFlags(t *testing.T) []string {
 func assertFlagsDocumented(t *testing.T, source, text string) {
 	t.Helper()
 	for _, name := range definedClientFlags(t) {
-		if undocumentedFlags[name] {
-			continue
-		}
 		re := regexp.MustCompile(`(?m)^\s*--?` + regexp.QuoteMeta(name) + `[\s,]`)
 		if !re.MatchString(text) {
 			t.Errorf("flag %q is defined in main.go but missing from %s", name, source)
