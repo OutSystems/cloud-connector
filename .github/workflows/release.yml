@@ -1,0 +1,374 @@
+# Release: build and scan under a read-only token, then publish that exact image.
+# The build job cannot push. Only the publish job holds packages: write, and it
+# asserts the image it loads is the image that passed the gate.
+
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false # never abandon a half-finished push
+
+env:
+  PACKAGE: ghcr.io/outsystems/outsystemscc
+
+jobs:
+  build-scan:
+    name: Build, scan and gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # upload Trivy/Grype SARIF to code scanning
+      issues: write # open the vulnerability alert issue; no secret needed
+    outputs:
+      version: ${{ steps.image.outputs.version }}
+      image_id: ${{ steps.image.outputs.id }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0 # goreleaser needs the tag and its history
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: GoReleaser build (local only)
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
+        with:
+          version: v2.20.2
+          args: release --clean --skip=publish --config .goreleaser.yaml
+
+      # Everything downstream scans and verifies this exact reference, never :latest.
+      - name: Identify the image that will be published
+        id: image
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version dist/metadata.json)
+          ref="${PACKAGE}:${version}"
+
+          docker image inspect "${ref}" >/dev/null \
+            || { echo "::error::GoReleaser did not build ${ref}"; exit 1; }
+          id=$(docker image inspect "${ref}" --format '{{.Id}}')
+
+          {
+            echo "version=${version}"
+            echo "ref=${ref}"
+            echo "id=${id}"
+          } >> "$GITHUB_OUTPUT"
+          echo "gating ${ref} (${id})"
+
+      - name: Show what was built
+        run: |
+          set -euo pipefail
+          echo "Go toolchain: $(go version | awk '{print $3}') (from the go.mod 'go' directive)"
+          echo "GoReleaser version: $(jq -r .version dist/metadata.json)"
+          echo "Images built locally:"
+          jq -r '.[] | select(.type == "Docker Image") | "  " + .name' dist/artifacts.json
+          echo "Archives built locally (uploaded to the Release after the gate):"
+          jq -r '.[] | select(.type == "Archive") | "  " + .name' dist/artifacts.json | sort
+
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_SHOW_SUPPRESSED: 'true'
+        with:
+          version: latest
+          image-ref: ${{ steps.image.outputs.ref }}
+          scan-type: image
+          scanners: vuln
+          vuln-type: os,library
+          trivyignores: .trivyignore
+          format: json
+          output: trivy.json
+          exit-code: '0' # the gate decides, not the scanner
+          timeout: 10m
+
+      - name: Trivy findings
+        if: always()
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: ./scripts/scan-report.sh report trivy trivy.json "${IMAGE_REF}"
+
+      - name: Resolve the latest Grype release
+        id: grype-version
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          v=$(gh api repos/anchore/grype/releases/latest --jq .tag_name)
+          case "${v}" in
+            v[0-9]*) ;;
+            *) echo "::error::refusing to install unexpected Grype tag '${v}'"; exit 1 ;;
+          esac
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
+          echo "Grype ${v} (action pins v0.118.0; overriding to latest)"
+
+      - name: Grype scan
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: ${{ steps.image.outputs.ref }}
+          grype-version: ${{ steps.grype-version.outputs.version }}
+          severity-cutoff: high
+          output-format: json
+          output-file: grype.json
+          fail-build: false # the gate decides, not the scanner
+
+      - name: Grype findings
+        if: always()
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: ./scripts/scan-report.sh report grype grype.json "${IMAGE_REF}"
+
+      - name: Gate on CRITICAL/HIGH and Go toolchain
+        run: ./scripts/scan-report.sh gate trivy.json grype.json
+
+      - name: Alert on Trivy findings
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ./scripts/scan-report.sh alert trivy trivy.json "${IMAGE_REF}" "Build-time" "${RUN_URL}"
+
+      - name: Alert on Grype findings
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ./scripts/scan-report.sh alert grype grype.json "${IMAGE_REF}" "Build-time" "${RUN_URL}"
+
+      - name: Convert the Trivy report to SARIF
+        if: always()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if ! command -v trivy >/dev/null 2>&1; then
+            echo "::warning::trivy is not on PATH — skipping SARIF conversion."
+            exit 0
+          fi
+          if [ ! -f trivy.json ]; then
+            echo "::warning::trivy.json is missing — skipping SARIF conversion."
+            exit 0
+          fi
+          trivy convert --format sarif --output trivy.sarif trivy.json
+          echo "wrote trivy.sarif ($(wc -c < trivy.sarif) bytes)"
+
+      - name: Grype scan (SARIF output)
+        if: always()
+        continue-on-error: true
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: ${{ steps.image.outputs.ref }}
+          grype-version: ${{ steps.grype-version.outputs.version }}
+          severity-cutoff: high
+          output-format: sarif
+          output-file: grype.sarif
+          fail-build: false
+
+      - name: Upload the Trivy SARIF to code scanning
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
+
+      - name: Upload the Grype SARIF to code scanning
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+        with:
+          sarif_file: grype.sarif
+          category: grype
+
+      - name: Generate the SPDX SBOM
+        continue-on-error: true
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ${{ steps.image.outputs.ref }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # The publish job gets the gated image as a file. It never rebuilds.
+      - name: Save the gated image
+        run: |
+          set -euo pipefail
+          mapfile -t images < <(jq -r '.[] | select(.type == "Docker Image") | .name' dist/artifacts.json)
+          [ "${#images[@]}" -gt 0 ] || { echo "::error::GoReleaser produced no images"; exit 1; }
+
+          printf 'saving %s\n' "${images[@]}"
+          docker save -o image.tar "${images[@]}"
+          echo "image.tar is $(du -h image.tar | cut -f1)"
+
+      - name: Upload the release inputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-inputs
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            image.tar
+            dist/
+            sbom.spdx.json
+
+  publish:
+    name: Publish to outsystemscc
+    needs: build-scan
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write # create the GitHub Release
+      packages: write # push to GHCR
+    env:
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build-scan.outputs.version }}
+      SCANNED_ID: ${{ needs.build-scan.outputs.image_id }}
+    steps:
+      - name: Download the release inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-inputs
+
+      # This is what makes "what we scanned is what we ship" literal.
+      - name: Load the image and prove it is the one that passed the gate
+        run: |
+          set -euo pipefail
+          docker load -i image.tar
+
+          loaded=$(docker image inspect "${PACKAGE}:${VERSION}" --format '{{.Id}}')
+          echo "gated image : ${SCANNED_ID}"
+          echo "loaded image: ${loaded}"
+          if [ "${loaded}" != "${SCANNED_ID}" ]; then
+            echo "::error::${PACKAGE}:${VERSION} is not the image that passed the gate. Refusing to publish."
+            exit 1
+          fi
+          echo "Image identity confirmed."
+
+      - name: Log in to GHCR
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+
+      # A published tag is never republished.
+      - name: Refuse to overwrite an existing version tag or Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if docker manifest inspect "${PACKAGE}:${VERSION}" >/dev/null 2>&1; then
+            echo "::error::${PACKAGE}:${VERSION} already exists. Published tags are immutable — bump the tag instead of re-running."
+            exit 1
+          fi
+
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "::error::Release ${GITHUB_REF_NAME} already exists. Releases are immutable — bump the tag instead of re-running."
+            exit 1
+          fi
+
+          echo "${PACKAGE}:${VERSION} and release ${GITHUB_REF_NAME} are both unpublished — proceeding."
+
+      - name: Push images to outsystemscc
+        run: |
+          set -euo pipefail
+          mapfile -t images < <(jq -r '.[] | select(.type == "Docker Image") | .name' dist/artifacts.json)
+          [ "${#images[@]}" -gt 0 ] || { echo "::error::no images to push"; exit 1; }
+
+          for img in "${images[@]}"; do
+            case "${img}" in
+              "${PACKAGE}:"*) ;;
+              *) echo "::error::refusing to push ${img} — this workflow may only write to ${PACKAGE}"
+                 exit 1 ;;
+            esac
+          done
+
+          for img in "${images[@]}"; do
+            echo "pushing ${img}"
+            docker push "${img}"
+          done
+
+      - name: Verify the registry resolves to the gated image
+        run: |
+          set -euo pipefail
+          pushed=$(docker image inspect "${PACKAGE}:${VERSION}" \
+                     --format '{{index .RepoDigests 0}}' | cut -d@ -f2)
+          registry=$(docker buildx imagetools inspect "${PACKAGE}:${VERSION}" \
+                       --format '{{json .Manifest}}' | jq -r .digest)
+
+          echo "pushed digest    : ${pushed}"
+          echo "registry resolves: ${registry}"
+          if [ "${pushed}" != "${registry}" ]; then
+            echo "::error::Digest mismatch — ${PACKAGE}:${VERSION} no longer resolves to the image that passed the gate."
+            exit 1
+          fi
+          echo "Digest match confirmed."
+
+          set +e
+          smoke=$(docker run --rm "${PACKAGE}:${VERSION}" --help 2>&1)
+          set -e
+          printf '%s\n' "${smoke}" | head -5
+
+      - name: Create the GitHub Release with the linux archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mapfile -t archives < <(jq -r '.[] | select(.type == "Archive") | .path' dist/artifacts.json | sort)
+          [ "${#archives[@]}" -gt 0 ] || { echo "::error::GoReleaser produced no archives"; exit 1; }
+          [ -f dist/checksums.txt ] || { echo "::error::dist/checksums.txt is missing"; exit 1; }
+
+          extra=()
+          if [ -f sbom.spdx.json ]; then
+            cp sbom.spdx.json "dist/outsystemscc_${VERSION}_sbom.spdx.json"
+            extra+=("dist/outsystemscc_${VERSION}_sbom.spdx.json")
+          else
+            echo "::warning::sbom.spdx.json was not produced — publishing without an SBOM."
+          fi
+
+          digest=$(docker image inspect "${PACKAGE}:${VERSION}" --format '{{index .RepoDigests 0}}')
+
+          {
+            echo "Built, scanned and published by \`release.yml\` (RDODCP-1463)."
+            echo
+            echo "Container image, scanned and gated before publish:"
+            echo
+            echo '```'
+            echo "${digest}"
+            echo '```'
+            if [ -f sbom.spdx.json ]; then
+              echo
+              echo "An unsigned SPDX SBOM of that image is attached (\`*_sbom.spdx.json\`)."
+            fi
+          } > release-notes.md
+
+          echo "Attaching:"
+          printf '  %s\n' "${archives[@]}" dist/checksums.txt ${extra[@]+"${extra[@]}"}
+
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md \
+            --latest \
+            --verify-tag \
+            "${archives[@]}" dist/checksums.txt ${extra[@]+"${extra[@]}"}
+
+          echo "Release published:"
+          gh release view "${GITHUB_REF_NAME}" --json assets \
+            --jq '.assets[] | "  \(.name)  \(.size) bytes"'
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io

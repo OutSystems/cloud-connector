@@ -1,0 +1,220 @@
+# CI: unit tests, workflow lint, and a build + vulnerability gate.
+# The image is built locally with --snapshot; nothing is published.
+# Trivy and Grype must both pass before a pull request can merge.
+
+
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+      - 'RDODCP-**'
+  push:
+    branches:
+      - main
+      - 'RDODCP-**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_REF: ghcr.io/outsystems/outsystemscc:latest
+
+jobs:
+  test:
+    name: Unit tests + govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: Unit tests
+        run: go test -race ./...
+
+      - name: govulncheck
+        if: always()
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+
+          go_directive=$(awk '/^go /{print $2; exit}' go.mod)
+          echo "go.mod 'go' directive  : ${go_directive}"
+          echo "toolchain used to build: $(go version | awk '{print $3}')"
+          echo
+
+          govulncheck -format json ./... > govulncheck.json
+
+          echo "--- Vulnerabilities this code CALLS (build-blocking) -------------------------"
+          jq -rs '
+            def pad($s; $n): ($s | tostring)[0:$n] as $t
+              | $t + ((" " * ($n - ($t | length))) // "");
+            def line($id; $mod; $cur; $fix): pad($id;16) + pad($mod;42) + pad($cur;16) + $fix;
+
+            [ .[] | select(.finding).finding ]
+            | map(select(.trace[0].function != null))
+            | group_by(.osv) | map(.[0])
+            | if length == 0 then "  None."
+              else
+                [ line("ID";"MODULE";"FOUND";"FIXED IN"),
+                  line("--";"------";"-----";"--------") ]
+                + map(line(.osv;
+                           (.trace[0].module  // "-");
+                           (.trace[0].version // "-");
+                           (.fixed_version    // "NO FIX AVAILABLE")))
+                | join("\n")
+              end
+          ' govulncheck.json
+
+          echo
+          echo "--- Present but NOT called (informational, not blocking) ---------------------"
+          jq -rs '
+            [ .[] | select(.finding).finding ] as $f
+            | ( $f | map(select(.trace[0].function != null) | .osv) | unique ) as $called
+            | $f
+            | map(select(.trace[0].function == null))
+            | map(select([.osv] | inside($called) | not))
+            | group_by(.osv) | map(.[0])
+            | if length == 0 then "  None."
+              else map("  \(.osv)  \(.trace[0].module) \(.trace[0].version // "-")  -> fixed in \(.fixed_version // "no fix")")
+                   | join("\n")
+              end
+          ' govulncheck.json
+
+          called=$(jq -rs '[ .[] | select(.finding).finding ]
+            | map(select(.trace[0].function != null) | .osv) | unique | length' govulncheck.json)
+
+          echo
+          if [ "${called}" -gt 0 ]; then
+            gofix=$(jq -rs '[ .[] | select(.finding).finding ]
+              | map(select(.trace[0].function != null and .trace[0].module == "stdlib") | .fixed_version)
+              | map(select(. != null) | ltrimstr("v")) | unique | join(", ")' govulncheck.json)
+            if [ -n "${gofix}" ]; then
+              echo "::error::Go toolchain is vulnerable. Set the 'go' directive in go.mod to ${gofix} (currently ${go_directive})."
+            fi
+            echo "::error::govulncheck: ${called} reachable vulnerability(ies). See the table above for the fixing version."
+            exit 1
+          fi
+          echo "govulncheck: no reachable vulnerabilities."
+
+  lint-workflows:
+    name: Workflow lint (actionlint + zizmor)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+
+      - name: actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint -color
+
+      - name: zizmor
+        run: |
+          python3 -m pip install --disable-pip-version-check --quiet zizmor==1.32.0
+          zizmor --persona=regular .github/workflows/
+
+  build-scan:
+    name: Build image + Trivy/Grype gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0 # goreleaser needs tag history to derive a version
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: GoReleaser build (snapshot, no publish)
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
+        with:
+          version: v2.20.2
+          args: release --snapshot --clean --config .goreleaser.yaml
+
+      - name: Confirm image was built locally
+        run: |
+          echo "Go toolchain: $(go version | awk '{print $3}') (from the go.mod 'go' directive)"
+          echo "Images built:"
+          docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | grep outsystemscc
+          docker image inspect "$IMAGE_REF" --format 'id={{.Id}} created={{.Created}}'
+
+      # No severity filter here: Go stdlib CVEs are reported UNKNOWN and would
+      # be dropped. The gate step filters the full JSON instead.
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_SHOW_SUPPRESSED: 'true'
+        with:
+          version: latest
+          image-ref: ${{ env.IMAGE_REF }}
+          scan-type: image
+          scanners: vuln
+          vuln-type: os,library
+          trivyignores: .trivyignore
+          format: json
+          output: trivy.json
+          exit-code: '0' # the gate step below decides, not the scanner
+          timeout: 10m
+
+      - name: Trivy findings
+        if: always()
+        run: ./scripts/scan-report.sh report trivy trivy.json "$IMAGE_REF"
+
+      # Resolved at run time: the action pins a Grype version internally and
+      # old releases are withdrawn upstream.
+      - name: Resolve the latest Grype release
+        id: grype-version
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          v=$(gh api repos/anchore/grype/releases/latest --jq .tag_name)
+          case "${v}" in
+            v[0-9]*) ;;
+            *) echo "::error::refusing to install unexpected Grype tag '${v}'"; exit 1 ;;
+          esac
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
+          echo "Grype ${v} (action pins v0.118.0; overriding to latest)"
+
+      - name: Grype scan
+        if: always()
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: ${{ env.IMAGE_REF }}
+          grype-version: ${{ steps.grype-version.outputs.version }}
+          severity-cutoff: high
+          output-format: json
+          output-file: grype.json
+          fail-build: false # the gate step below decides, not the scanner
+
+      - name: Grype findings
+        if: always()
+        run: ./scripts/scan-report.sh report grype grype.json "$IMAGE_REF"
+
+      # The same script release.yml runs before publishing, so the gate that
+      # blocks a PR is the gate that blocks a release.
+      - name: Gate on CRITICAL/HIGH and Go toolchain
+        if: always()
+        run: ./scripts/scan-report.sh gate trivy.json grype.json

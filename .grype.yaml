@@ -1,0 +1,3 @@
+# Grype config. Auto-discovered from the working directory, so no -c flag is
+# needed. Each suppression needs a reference, a reason and a review date.
+ignore: []
