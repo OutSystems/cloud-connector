@@ -20,4 +20,4 @@ require (
 
 replace github.com/jpillora/chisel => github.com/outsystems/chisel v1.12.0-os.5
 
-go 1.26.11
+go 1.27.5
