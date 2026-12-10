@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -261,7 +262,6 @@ func client(args []string) {
 	flags.StringVar(&config.Proxy, "proxy", "", "")
 	flags.Var(&headerFlags{config.Headers}, "header", "")
 	tokenFile := flags.String("token-file", "", "")
-	hostname := flags.String("hostname", "", "Deprecated, will be ignored")
 	pid := flags.Bool("pid", false, "")
 	verbose := flags.Bool("v", false, "")
 
@@ -278,9 +278,13 @@ func client(args []string) {
 
 	flags.Usage = func() {
 		fmt.Print(clientHelp)
-		os.Exit(0)
 	}
-	flags.Parse(args)
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
 
 	if err := applyToken(*tokenFile, config.Headers); err != nil {
 		log.Fatal(err)
@@ -327,10 +331,6 @@ func client(args []string) {
 
 	if config.Auth == "" {
 		config.Auth = os.Getenv("AUTH")
-	}
-	if *hostname != "" {
-		log.Printf("[WARN] The --hostname flag will be removed in a future release. Please consider removing it to avoid breaking changes.\n" +
-			"Please specify the correct server URL directly instead.\n")
 	}
 
 	c, err := newChiselClient(&config, *verbose)
