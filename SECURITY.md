@@ -12,7 +12,7 @@ Report privately through GitHub's private vulnerability reporting:
 
 The report is visible only to the maintainers of this repository until an
 advisory is published. If you cannot use that form, contact OutSystems through
-the channel listed at <https://www.outsystems.com/trust/> and reference this
+the channel listed at <https://www.outsystems.com/platform/security> and reference this
 repository.
 
 <!-- TODO(RDODCP-1464): name the response owner here. -->
