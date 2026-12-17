@@ -161,6 +161,20 @@ jobs:
 
       # No severity filter here: Go stdlib CVEs are reported UNKNOWN and would
       # be dropped. The gate step filters the full JSON instead.
+      # Wiz used to be the only thing checking the Dockerfile itself. With Wiz
+      # off for this repository, this step keeps that coverage: it scans the
+      # Dockerfile we ship and fails the build on a HIGH or CRITICAL
+      # misconfiguration.
+      - name: Trivy IaC scan of the shipped Dockerfile
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: latest
+          scan-type: config
+          scan-ref: Dockerfile
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          timeout: 5m
+
       - name: Trivy scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
