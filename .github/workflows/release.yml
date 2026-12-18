@@ -115,7 +115,7 @@ jobs:
           echo "Grype ${v} (action pins v0.118.0; overriding to latest)"
 
       - name: Grype scan
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: ${{ steps.image.outputs.ref }}
           grype-version: ${{ steps.grype-version.outputs.version }}
@@ -168,7 +168,7 @@ jobs:
       - name: Grype scan (SARIF output)
         if: always()
         continue-on-error: true
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: ${{ steps.image.outputs.ref }}
           grype-version: ${{ steps.grype-version.outputs.version }}
