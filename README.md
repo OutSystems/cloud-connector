@@ -77,11 +77,11 @@ Run the Docker image directly from the OutSystems GitHub container registry:
 
 To enhance the resilience of `outsystemscc` consider running the Docker container in detached mode and configuring it to restart automatically in case of failures. This can be achieved by adding the `-d` flag and the `--restart=on-failure:<n>` option, where `<n>` is the maximum number of restart attempts. For example:
 
-    docker run -d --restart=on-failure:3 ghcr.io/outsystems/outsystemscc:2.0.11 --help
+    docker run -d --restart=on-failure:3 ghcr.io/outsystems/outsystemscc:3.0.0 --help
 
 The `-d` flag runs the Docker container in detached mode, setting it to run in the background. The `--restart=on-failure` option ensures that the container will automatically restart up to `<n>` times if it exits with a non-zero status. For more information, see the [Docker run reference](https://docs.docker.com/engine/reference/run/).
 
-⚠️ **Production Recommendation**: Always pin to a specific version tag (e.g., `ghcr.io/outsystems/outsystemscc:2.0.11`) rather than using `:latest`. Using `:latest` may result in automatic upgrades without your knowledge or control. Pinning to a specific version ensures upgrades are deliberate and controlled. Check the [releases page](https://github.com/OutSystems/cloud-connector/releases) for available versions and upgrade consciously when needed.
+⚠️ **Production Recommendation**: Always pin to a specific version tag (e.g., `ghcr.io/outsystems/outsystemscc:3.0.0`) rather than using `:latest`. Using `:latest` may result in automatic upgrades without your knowledge or control. Pinning to a specific version ensures upgrades are deliberate and controlled. Check the [releases page](https://github.com/OutSystems/cloud-connector/releases) for available versions and upgrade consciously when needed.
 
 If you're running the container on a runtime where you need to specify the command line or override the entrypoint (for example on Azure Container Instances or AWS Fargate):
 
@@ -99,7 +99,7 @@ Docker's default bridge network adds extra layers (NAT and connection tracking) 
       --name outsystemscc \
       --network host \
       --restart=on-failure:3 \
-      ghcr.io/outsystems/outsystemscc:2.0.11 \
+      ghcr.io/outsystems/outsystemscc:3.0.0 \
       --token-file /etc/secrets/token \
       https://organization.outsystems.app/sg_6c23a5b4-b718-4634-a503-f22aed17d4e7 \
       R:8081:192.168.0.3:8393 --keepalive 10s
@@ -112,7 +112,7 @@ The tunnel traverses layers with independent idle timeouts. Corporate firewalls 
 
 **Consider pinning the image version**
 
-Using the same specific image tag in all your stages (for example `ghcr.io/outsystems/outsystemscc:2.0.11` rather than `:latest`) keeps behavior consistent across stages and makes troubleshooting easier. See the production recommendation in [Docker](#docker) above.
+Using the same specific image tag in all your stages (for example `ghcr.io/outsystems/outsystemscc:3.0.0` rather than `:latest`) keeps behavior consistent across stages and makes troubleshooting easier. See the production recommendation in [Docker](#docker) above.
 
 **Consider tuning the TCP buffers on the host**
 
@@ -161,7 +161,7 @@ Because these IP addresses may change over time, it is recommended to:
 
 ## 3. <a name="usage"></a> Usage <small><sup>[Top ▲](#table-of-contents)</sup></small>
 
-The examples below use the binary command, `outsystemscc`. If you are using Docker, replace the command with `docker run --rm -it ghcr.io/outsystems/outsystemscc:2.0.11` or a custom command as outlined in [Docker](#docker) section. 
+The examples below use the binary command, `outsystemscc`. If you are using Docker, replace the command with `docker run --rm -it ghcr.io/outsystems/outsystemscc:3.0.0` or a custom command as outlined in [Docker](#docker) section. 
 
 After using `outsystemscc` to connect one or more endpoints, you have a list of connected endpoint(s) of the form `secure-gateway:<port>`. You or a member of your team can use these addresses directly in app development in ODC Studio or in developing external libraries using custom code.
 
@@ -229,7 +229,7 @@ We recommend restricting the file's permissions to `600` so only its owner can r
 >
 >       docker run --user "$(id -u):$(id -g)" \
 >         -v "$(pwd)/token.txt:/etc/secrets/token:ro" \
->         ghcr.io/outsystems/outsystemscc:2.0.11 \
+>         ghcr.io/outsystems/outsystemscc:3.0.0 \
 >         --token-file /etc/secrets/token \
 >         https://organization.outsystems.app/sg_6c23a5b4-b718-4634-a503-f22aed17d4e7 \
 >         R:8081:192.168.0.3:8393

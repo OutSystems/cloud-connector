@@ -1,0 +1,186 @@
+# Rescans the published image on a schedule, so a CVE disclosed after
+# release is still found. A CRITICAL/HIGH finding opens an issue, which
+# is what reaches Slack -- no webhook secret is needed.
+
+
+name: Rescan published image
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      image:
+        description: 'Image to rescan (must be under ghcr.io/outsystems/)'
+        required: false
+        default: 'ghcr.io/outsystems/outsystemscc:latest'
+  repository_dispatch:
+    types: [rescan-published-image]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rescan-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEFAULT_IMAGE: ghcr.io/outsystems/outsystemscc:latest
+
+jobs:
+  rescan:
+    name: Rescan published image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read # harmless on a public package; required if it is ever private
+      security-events: write # upload Trivy/Grype SARIF to code scanning
+      issues: write # open the vulnerability alert issue; no secret needed
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Resolve image to rescan
+        env:
+          REQUESTED_IMAGE: ${{ github.event.inputs.image || github.event.client_payload.image || '' }}
+        run: |
+          set -euo pipefail
+          image="${REQUESTED_IMAGE:-${DEFAULT_IMAGE}}"
+
+          case "${image}" in
+            ghcr.io/outsystems/*:*) ;;
+            *) echo "::error::refusing to scan '${image}' — only ghcr.io/outsystems/<pkg>:<tag> is allowed"
+               exit 1 ;;
+          esac
+
+          echo "IMAGE_REF=${image}" >> "${GITHUB_ENV}"
+          echo "Rescanning ${image}"
+
+      - name: Log in to GHCR
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+
+      - name: Pull the published image
+        run: |
+          set -euo pipefail
+          docker pull "${IMAGE_REF}"
+          docker image inspect "${IMAGE_REF}" \
+            --format 'digest={{index .RepoDigests 0}} created={{.Created}}'
+
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_SHOW_SUPPRESSED: 'true'
+        with:
+          version: latest
+          image-ref: ${{ env.IMAGE_REF }}
+          scan-type: image
+          scanners: vuln
+          vuln-type: os,library
+          trivyignores: .trivyignore
+          format: json
+          output: trivy.json
+          exit-code: '0'
+          timeout: 10m
+
+      - name: Trivy findings
+        if: always()
+        run: ./scripts/scan-report.sh report trivy trivy.json "$IMAGE_REF"
+
+      - name: Resolve the latest Grype release
+        id: grype-version
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          v=$(gh api repos/anchore/grype/releases/latest --jq .tag_name)
+          case "${v}" in
+            v[0-9]*) ;;
+            *) echo "::error::refusing to install unexpected Grype tag '${v}'"; exit 1 ;;
+          esac
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
+          echo "Grype ${v} (action pins v0.118.0; overriding to latest)"
+
+      - name: Grype scan
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: ${{ env.IMAGE_REF }}
+          grype-version: ${{ steps.grype-version.outputs.version }}
+          severity-cutoff: high
+          output-format: json
+          output-file: grype.json
+          fail-build: false
+
+      - name: Grype findings
+        if: always()
+        run: ./scripts/scan-report.sh report grype grype.json "$IMAGE_REF"
+
+      - name: Gate on CRITICAL/HIGH and Go toolchain
+        run: ./scripts/scan-report.sh gate trivy.json grype.json
+
+      # The alert is an issue, not a run notification: a clean scan is silent.
+      - name: Alert on Trivy findings
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ./scripts/scan-report.sh alert trivy trivy.json "${IMAGE_REF}" "" "${RUN_URL}"
+
+      - name: Alert on Grype findings
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ./scripts/scan-report.sh alert grype grype.json "${IMAGE_REF}" "" "${RUN_URL}"
+
+      - name: Convert the Trivy report to SARIF
+        if: always()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if ! command -v trivy >/dev/null 2>&1; then
+            echo "::warning::trivy is not on PATH — skipping SARIF conversion."
+            exit 0
+          fi
+          if [ ! -f trivy.json ]; then
+            echo "::warning::trivy.json is missing — skipping SARIF conversion."
+            exit 0
+          fi
+          trivy convert --format sarif --output trivy.sarif trivy.json
+          echo "wrote trivy.sarif ($(wc -c < trivy.sarif) bytes)"
+
+      - name: Grype scan (SARIF output)
+        if: always()
+        continue-on-error: true
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: ${{ env.IMAGE_REF }}
+          grype-version: ${{ steps.grype-version.outputs.version }}
+          severity-cutoff: high
+          output-format: sarif
+          output-file: grype.sarif
+          fail-build: false
+
+      - name: Upload the Trivy SARIF to code scanning
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-rescan
+
+      - name: Upload the Grype SARIF to code scanning
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+        with:
+          sarif_file: grype.sarif
+          category: grype-rescan
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io

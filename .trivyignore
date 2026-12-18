@@ -1,0 +1,7 @@
+# Trivy suppressions. Each entry needs a reference, a reason and a review date.
+#
+# CVE-2026-48113 — false positive. Reported against the chisel dependency,
+# where the fix is already present; the fork tag is a SemVer pre-release and so
+# sorts below the fixed version. Drop this once the tag sorts above the fix.
+# Ref: RDODCP-917  |  Review by: 2027-03-31
+CVE-2026-48113
